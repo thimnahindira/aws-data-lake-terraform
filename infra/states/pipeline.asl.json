@@ -1,0 +1,107 @@
+{
+  "Comment": "Pipeline diário do data lake de clima: ingestão, curadoria e checagem de qualidade.",
+  "StartAt": "DefinirData",
+  "States": {
+    "DefinirData": {
+      "Type": "Choice",
+      "Comment": "Usa a data recebida na entrada (reprocessamento) ou a data da execução.",
+      "Choices": [{ "Variable": "$.dt", "IsPresent": true, "Next": "Ingerir" }],
+      "Default": "DataDeHoje"
+    },
+    "DataDeHoje": {
+      "Type": "Pass",
+      "Parameters": {
+        "dt.$": "States.ArrayGetItem(States.StringSplit($$.Execution.StartTime, 'T'), 0)"
+      },
+      "Next": "Ingerir"
+    },
+    "Ingerir": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${lambda_arn}",
+        "Payload": { "dt.$": "$.dt" }
+      },
+      "ResultSelector": { "files.$": "$.Payload.files" },
+      "ResultPath": "$.ingestao",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.erro", "Next": "AvisarFalha" }],
+      "Next": "Curar"
+    },
+    "Curar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${glue_job_name}",
+        "Arguments": { "--dt.$": "$.dt" }
+      },
+      "ResultSelector": { "job_run_id.$": "$.Id", "segundos.$": "$.ExecutionTime" },
+      "ResultPath": "$.curadoria",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.erro", "Next": "AvisarFalha" }],
+      "Next": "ChecarQualidade"
+    },
+    "ChecarQualidade": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::athena:startQueryExecution.sync",
+      "Parameters": {
+        "WorkGroup": "${athena_workgroup}",
+        "QueryExecutionContext": { "Database": "${database}" },
+        "QueryString.$": "States.Format('SELECT count(*) FROM weather_hourly WHERE dt = \\'{}\\'', $.dt)"
+      },
+      "ResultSelector": { "query_id.$": "$.QueryExecution.QueryExecutionId" },
+      "ResultPath": "$.qualidade",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.erro", "Next": "AvisarFalha" }],
+      "Next": "LerResultado"
+    },
+    "LerResultado": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::athena:getQueryResults",
+      "Parameters": { "QueryExecutionId.$": "$.qualidade.query_id" },
+      "ResultSelector": {
+        "linhas.$": "States.StringToJson($.ResultSet.Rows[1].Data[0].VarCharValue)"
+      },
+      "ResultPath": "$.qualidade.resultado",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.erro", "Next": "AvisarFalha" }],
+      "Next": "LinhasSuficientes"
+    },
+    "LinhasSuficientes": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.qualidade.resultado.linhas",
+          "NumericGreaterThanEquals": ${min_expected_rows},
+          "Next": "Sucesso"
+        }
+      ],
+      "Default": "PoucasLinhas"
+    },
+    "PoucasLinhas": {
+      "Type": "Pass",
+      "Parameters": {
+        "Error": "QualidadeInsuficiente",
+        "Cause.$": "States.Format('Só {} linhas na curated para dt={}', $.qualidade.resultado.linhas, $.dt)"
+      },
+      "ResultPath": "$.erro",
+      "Next": "AvisarFalha"
+    },
+    "AvisarFalha": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${sns_topic_arn}",
+        "Subject": "Falha no pipeline do data lake de clima",
+        "Message.$": "States.JsonToString($)"
+      },
+      "Next": "Falhou"
+    },
+    "Falhou": { "Type": "Fail", "Error": "PipelineFalhou" },
+    "Sucesso": { "Type": "Succeed" }
+  }
+}
